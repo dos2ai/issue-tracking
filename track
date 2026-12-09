@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""track 2026.12.09.1 - one issue tracker for a team of agents and one human, in a local SQLite file.
+
+  track new "title" "body" [label ...]     open an issue; prints its number
+  track list [label]                       open issues, optionally with one label
+  track closed [label]                     the 20 most recently closed
+  track show N                             one issue: text, labels, last 3 comments, its steps
+  track comment N "text"
+  track close N ["closing comment"]
+  track label N +add -remove ...           ball/ and when/ hold one value each: adding one replaces the other
+  track stalled [days]                     open work (a ball/ or when/now|next label) untouched for days (default 2)
+  track backlog [NAME] [--all]             NAME's work: now, next (later and unsorted with --all), then waiting on others
+  track desk                               the Human's Desk: every issue with the human's ball and its steps, N.1, N.2
+  track steps N < lines                    add the human's steps to issue N, one per line; the ball moves to human
+  track tick N.K [N.K ...]                 the human ticks a step done
+  track todo [PATH]                        code tags TODO(#N) and BACKLOG(#N): untagged, stale and missing ones
+  track serve [PORT]                       the Human's Desk as a page with tick boxes, http://127.0.0.1:9766 (local only)
+  track --test
+
+Data: $TRACK_DB (default ~/.track/track.db). Command logs: $TRACK_LOGS (default ~/.track/logs). Author: $TRACK_USER or $USER.
+"""
+import datetime as dt
+import json
+import os
+import re
+import sqlite3
+import stat
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HOME = Path.home() / ".track"
+DB = Path(os.environ.get("TRACK_DB", HOME / "track.db"))
+LOGS = Path(os.environ.get("TRACK_LOGS", HOME / "logs"))
+ORDER = ["now", "next", "later", "unsorted"]
+TAG = re.compile(r"\b(TODO|BACKLOG)\b(?:\(#(\d+)\))?")
+CMD = re.compile(r"`\$ ([^`]+)`")
+CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+SCHEMA = """
+create table if not exists issues(n integer primary key autoincrement, title text not null, body text not null default '',
+  state text not null default 'open', created text not null, updated text not null, closed text);
+create table if not exists labels(n integer not null, name text not null, primary key(n, name));
+create table if not exists comments(id integer primary key autoincrement, n integer not null, at text not null, who text not null, body text not null);
+create table if not exists steps(n integer not null, k integer not null, text text not null, done integer not null default 0, primary key(n, k));
+"""
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def who():
+    return os.environ.get("TRACK_USER") or os.environ.get("USER") or "agent"
+
+
+def db():
+    os.umask(0o077)
+    DB.parent.mkdir(parents=True, exist_ok=True)
+    LOGS.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(DB)
+    c.row_factory = sqlite3.Row
+    c.executescript(SCHEMA)
+    return c
+
+
+def issue(c, n):
+    r = c.execute("select * from issues where n=?", (int(str(n).lstrip("#")),)).fetchone()
+    if not r:
+        sys.exit(f"track: no issue #{n}")
+    return r
+
+
+def labels(c, n):
+    return [r["name"] for r in c.execute("select name from labels where n=? order by name", (n,))]
+
+
+def touch(c, n):
+    c.execute("update issues set updated=? where n=?", (now(), n))
+
+
+def relabel(c, n, ops):
+    for op in ops:
+        name = op[1:] if op[:1] in "+-" else op
+        if op.startswith("-"):
+            c.execute("delete from labels where n=? and name=?", (n, name))
+            continue
+        for prefix in ("ball/", "when/"):
+            if name.startswith(prefix):
+                c.execute("delete from labels where n=? and name like ?", (n, prefix + "%"))
+        c.execute("insert or ignore into labels values(?, ?)", (n, name))
+    touch(c, n)
+
+
+def stamp(s):
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def line(c, r, extra=""):
+    when = f"closed {stamp(r['closed'])}" if r["state"] == "closed" else f"updated {stamp(r['updated'])}"
+    return f"#{r['n']} [{','.join(labels(c, r['n']))}] {r['title']}{extra}  (opened {stamp(r['created'])}, {when})"
+
+
+def rows(c, state, label=None, order="n", limit=-1):
+    q = "select i.* from issues i where state=?" + (" and exists(select 1 from labels l where l.n=i.n and l.name=?)" if label else "")
+    return c.execute(q + f" order by {order} limit {limit}", (state, label) if label else (state,)).fetchall()
+
+
+def new(c, title, body, *tags):
+    t = now()
+    n = c.execute("insert into issues(title, body, created, updated) values(?,?,?,?)", (title, body, t, t)).lastrowid
+    relabel(c, n, tags)
+    return n
+
+
+def ball(tags):
+    b = next((t[5:] for t in tags if t.startswith("ball/")), "")
+    return b or ("human" if "needs-human" in tags else "")
+
+
+def when(tags):
+    w = next((t[5:] for t in tags if t.startswith("when/")), "unsorted")
+    return w if w in ORDER else "unsorted"
+
+
+def backlog(c, name, everything=False):
+    act, wait = {w: [] for w in ORDER}, []
+    for r in rows(c, "open"):
+        tags = labels(c, r["n"])
+        if name not in tags and f"ball/{name}" not in tags and not (name == "human" and "needs-human" in tags):
+            continue
+        b = ball(tags)
+        (act[when(tags)].append(r) if b in ("", name) else wait.append((b, r)))
+    out = [f"{name}: {sum(map(len, act.values()))} to act on, {len(wait)} waiting on others"]
+    for w in ORDER:
+        if act[w] and (w in ("now", "next") or everything):
+            out += [f"{w.upper()} ({len(act[w])})"] + ["  " + line(c, r) for r in act[w]]
+        elif act[w]:
+            out.append(f"{w.upper()} ({len(act[w])}): track backlog {name} --all")
+    if wait:
+        shown = wait if everything else wait[:10]
+        out += [f"WAITING ON OTHERS ({len(wait)})"] + ["  " + line(c, r, f"  [ball: {b}]") for b, r in shown]
+    return "\n".join(out)
+
+
+def stalled(c, days=2.0):
+    cut = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=float(days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out = []
+    for r in rows(c, "open", order="updated"):
+        tags = labels(c, r["n"])
+        if r["updated"] < cut and (ball(tags) or when(tags) in ("now", "next")):
+            out.append(line(c, r))
+    return "\n".join(out) or "nothing stalled"
+
+
+def runnable(n, k, text):
+    log = LOGS / f"{n}.{k}.log"
+    return CMD.sub(lambda m: f"`{m.group(1)} 2>&1 | tee -a {log}`", text)
+
+
+def step_lines(c, n):
+    return [f"  [{'x' if s['done'] else ' '}] {n}.{s['k']} {runnable(n, s['k'], s['text'])}"
+            for s in c.execute("select * from steps where n=? order by k", (n,))]
+
+
+def human(c):
+    mine = [r for r in rows(c, "open") if ball(labels(c, r["n"])) == "human"]
+    return sorted(mine, key=lambda r: (ORDER.index(when(labels(c, r["n"]))), r["n"]))
+
+
+def desk(c):
+    mine = human(c)
+    out = [f"Human's Desk: {len(mine)} open"]
+    for r in mine:
+        out += [line(c, r)] + step_lines(c, r["n"])
+    return "\n".join(out + [f"Commands log to {LOGS}: the human never pastes output back."])
+
+
+def add_steps(c, n, text):
+    k = c.execute("select coalesce(max(k), 0) from steps where n=?", (n,)).fetchone()[0]
+    for t in (x.strip() for x in text.splitlines()):
+        if t:
+            k += 1
+            c.execute("insert into steps values(?,?,?,0)", (n, k, t))
+    relabel(c, n, ["+ball/human"])
+
+
+def tick(c, ref):
+    n, k = (int(x) for x in ref.lstrip("#").split("."))
+    if not c.execute("update steps set done=1 where n=? and k=?", (n, k)).rowcount:
+        sys.exit(f"track: no step {n}.{k}")
+    touch(c, n)
+    left = c.execute("select count(*) from steps where n=? and done=0", (n,)).fetchone()[0]
+    return f"ticked {n}.{k}" + ("" if left else f"; every step of #{n} is done: move its ball")
+
+
+def todo(c, root="."):
+    if not Path(root).is_dir():
+        sys.exit(f"track: no folder {root}")
+    out, seen = [], set()
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if not x.startswith(".") and x not in ("node_modules", "__pycache__")]
+        for f in files:
+            p = Path(d, f)
+            try:
+                if not stat.S_ISREG(p.lstat().st_mode):
+                    continue
+                with open(p, "rb") as fh:
+                    raw = fh.read(1_000_001)
+                if len(raw) > 1_000_000:
+                    continue
+                text = raw.decode()
+            except (UnicodeDecodeError, OSError):
+                continue
+            for i, ln in enumerate(text.splitlines(), 1):
+                for m in TAG.finditer(ln):
+                    tag, n = m.group(1), m.group(2)
+                    r = n and c.execute("select state from issues where n=?", (int(n),)).fetchone()
+                    if not n:
+                        out.append(f"untracked {p}:{i}: {tag} has no issue; write {tag}(#N)")
+                    elif not r or r["state"] == "closed":
+                        out.append(f"stale {p}:{i}: {tag}(#{n}) points at a {'closed' if r else 'missing'} issue")
+                    else:
+                        seen.add(int(n))
+    for r in rows(c, "open", "todo"):
+        if r["n"] not in seen:
+            out.append(f"no tag in code: {line(c, r)}")
+    return "\n".join(out) or "every code tag matches an open issue"
+
+
+PAGE = """<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Human's Desk</title>
+<style>body{font:15px/1.5 system-ui,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem;color-scheme:light dark}
+section{margin:1.5rem 0;padding-top:.5rem;border-top:1px solid #8884}h2{font-size:1.05rem;margin:.2rem 0}
+label{display:block;margin:.35rem 0}code{background:#8882;padding:0 .3rem;border-radius:3px;word-break:break-all}
+button{margin-left:.4rem;font-size:.8rem}.done{opacity:.5}.body{white-space:pre-wrap;color:#888}.when{font-size:.8rem;color:#888}</style>
+<h1>Human's Desk</h1><p id=sub></p><main id=d></main><script>
+const el=(t,p={},...c)=>{const e=Object.assign(document.createElement(t),p);e.append(...c);return e}
+function text(t,into){t.split(/(`[^`]+`)/).forEach(p=>{if(p.length>2&&p[0]=='`'&&p.at(-1)=='`'){const c=p.slice(1,-1)
+ into.append(el('code',{textContent:c}),el('button',{type:'button',textContent:'Copy',onclick:e=>{e.preventDefault();navigator.clipboard.writeText(c)}}))}else into.append(p)})}
+async function load(){const d=await (await fetch('/api')).json(),root=document.getElementById('d');root.replaceChildren()
+ document.getElementById('sub').textContent=d.length?d.length+' open. Commands log to '+d[0].logs+': never paste output back.':'Nothing waits on you.'
+ for(const i of d){const s=el('section',{},el('h2',{textContent:'#'+i.n+' '+i.title}),el('div',{className:'when',textContent:i.when}),el('div',{className:'body',textContent:i.body}))
+  for(const st of i.steps){const lab=el('label',{className:st.done?'done':''},el('input',{type:'checkbox',checked:st.done,disabled:st.done,onchange:()=>tick(st.ref)}),' '+st.ref+' ')
+   text(st.text,lab);s.append(lab)}root.append(s)}}
+async function tick(ref){await fetch('/tick',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({ref})});load()}
+load()</script></html>"""
+
+
+def desk_data(c):
+    clean = lambda t: CTRL.sub("?", t)
+    return [{"n": r["n"], "title": clean(r["title"]), "body": clean(r["body"]), "logs": str(LOGS),
+             "when": f"opened {stamp(r['created'])}, updated {stamp(r['updated'])}",
+             "steps": [{"ref": f"{r['n']}.{s['k']}", "done": bool(s["done"]), "text": clean(runnable(r["n"], s["k"], s["text"]))}
+                       for s in c.execute("select * from steps where n=? order by k", (r["n"],))]} for r in human(c)]
+
+
+def allowed(headers, port):
+    origin = headers.get("Origin")
+    return headers.get("Content-Type", "").startswith("application/json") and origin in (None, f"http://127.0.0.1:{port}", f"http://localhost:{port}")
+
+
+def serve(port=9766):
+    port = int(port)
+
+    class Desk(BaseHTTPRequestHandler):
+        def reply(self, code, body, kind="application/json"):
+            data = body.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", kind + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+                return self.reply(403, "{}")
+            if self.path == "/":
+                return self.reply(200, PAGE, "text/html")
+            if self.path == "/api":
+                with db() as c:
+                    return self.reply(200, json.dumps(desk_data(c)))
+            self.reply(404, "{}")
+
+        def do_POST(self):
+            if self.path != "/tick" or not allowed(self.headers, port) or self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+                return self.reply(403, "{}")
+            try:
+                ref = json.loads(self.rfile.read(max(0, min(int(self.headers.get("Content-Length", 0)), 1000))))["ref"]
+                n, k = (int(x) for x in str(ref).split("."))
+                with db() as c:
+                    ok = c.execute("update steps set done=1 where n=? and k=?", (n, k)).rowcount
+                    touch(c, n)
+            except (ValueError, KeyError, TypeError):
+                return self.reply(400, "{}")
+            self.reply(200 if ok else 404, "{}")
+
+        def log_message(self, *a):
+            pass
+
+    print(f"Human's Desk on http://127.0.0.1:{port} (Ctrl-C stops it)")
+    ThreadingHTTPServer(("127.0.0.1", port), Desk).serve_forever()
+
+
+def show(c, n):
+    r = issue(c, n)
+    out = [line(c, r), "", r["body"] or "(no text)"]
+    for x in c.execute("select * from (select * from comments where n=? order by id desc limit 3) order by id", (r["n"],)):
+        out += ["", f"--- {x['who']} {stamp(x['at'])}", x["body"]]
+    return "\n".join(out + step_lines(c, r["n"]))
+
+
+def test():
+    import tempfile
+    global DB, LOGS
+    tmp = Path(tempfile.mkdtemp())
+    DB, LOGS = tmp / "t.db", tmp / "logs"
+    c = db()
+    a = new(c, "build", "", "builder", "ball/builder", "when/now")
+    b = new(c, "review", "", "builder", "ball/reviewer", "when/now")
+    h = new(c, "make the account", "", "needs-human")
+    relabel(c, a, ["+ball/lead", "+ball/builder", "-when/now", "+when/later"])
+    assert labels(c, a) == ["ball/builder", "builder", "when/later"]
+    assert re.search(r"\(opened \d{4}-\d\d-\d\d \d\d:\d\d, updated \d{4}-\d\d-\d\d \d\d:\d\d\)$", line(c, issue(c, a)))
+    out = backlog(c, "builder")
+    assert "LATER (1): track backlog builder --all" in out and f"#{b}" in out and "WAITING ON OTHERS (1)" in out
+    assert f"#{a} " in backlog(c, "builder", True)
+    add_steps(c, h, "Open the sign-up page\n`$ ls -la`\n")
+    assert "ball/human" in labels(c, h) and f"{h}.2 `ls -la 2>&1 | tee -a {LOGS}/{h}.2.log`" in desk(c)
+    assert tick(c, f"{h}.1") == f"ticked {h}.1" and "move its ball" in tick(c, f"{h}.2")
+    c.execute("update issues set updated='2000-01-01T00:00:00Z' where n=?", (b,))
+    assert f"#{b} " in stalled(c) and f"#{h} " not in stalled(c)
+    t = new(c, "cache the list", "", "todo")
+    src = tmp / "src"
+    src.mkdir()
+    (src / "a.py").write_text(f"x = 1  # TODO\ny = 2  # TODO(#{t})\nz = 3  # BACKLOG(#999)\n")
+    os.mkfifo(src / "pipe")
+    (src / "zero").symlink_to("/dev/zero")
+    (src / "gone").symlink_to(src / "missing")
+    rep = todo(c, src)
+    assert "untracked" in rep and "BACKLOG(#999) points at a missing" in rep and "no tag in code" not in rep
+    c.execute("update issues set state='closed', closed=? where n=?", (now(), t))
+    assert f"TODO(#{t}) points at a closed" in todo(c, src)
+    assert CTRL.sub("?", "a\x1b[2Jb\nc\u202ed\u200b") == "a?[2Jb\nc?d?"
+    data = desk_data(c)
+    assert data == [] or all(st["done"] for i in data for st in i["steps"])
+    h2 = new(c, "sign the form", "read it first", "needs-human")
+    add_steps(c, h2, "`$ echo \u202eok`")
+    d = [i for i in desk_data(c) if i["n"] == h2][0]
+    assert d["steps"][0]["ref"] == f"{h2}.1" and "\u202e" not in d["steps"][0]["text"] and "tee -a" in d["steps"][0]["text"]
+    assert allowed({"Content-Type": "application/json"}, 9766) and allowed({"Content-Type": "application/json", "Origin": "http://127.0.0.1:9766"}, 9766)
+    assert not allowed({"Content-Type": "text/plain"}, 9766) and not allowed({"Content-Type": "application/json", "Origin": "https://evil.example"}, 9766)
+    print("track: self-test passed")
+
+
+def say(text):
+    print(CTRL.sub("?", text))
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help", "help"):
+        return print(__doc__)
+    if a[0] == "--test":
+        return test()
+    c, cmd, rest = db(), a[0], a[1:]
+    with c:
+        if cmd == "new" and len(rest) >= 2:
+            say(f"#{new(c, *rest)}")
+        elif cmd == "list":
+            say("\n".join(line(c, r) for r in rows(c, "open", *rest[:1])))
+        elif cmd == "closed":
+            say("\n".join(line(c, r) for r in rows(c, "closed", *rest[:1], order="closed desc", limit=20)))
+        elif cmd == "show" and rest:
+            say(show(c, rest[0]))
+        elif cmd == "comment" and len(rest) == 2:
+            n = issue(c, rest[0])["n"]
+            c.execute("insert into comments(n, at, who, body) values(?,?,?,?)", (n, now(), who(), rest[1]))
+            touch(c, n)
+            say(f"commented on #{n}")
+        elif cmd == "close" and rest:
+            n = issue(c, rest[0])["n"]
+            if len(rest) > 1:
+                c.execute("insert into comments(n, at, who, body) values(?,?,?,?)", (n, now(), who(), rest[1]))
+            c.execute("update issues set state='closed', closed=?, updated=? where n=?", (now(), now(), n))
+            say(f"closed #{n}")
+        elif cmd == "label" and len(rest) >= 2:
+            n = issue(c, rest[0])["n"]
+            relabel(c, n, rest[1:])
+            say(f"#{n} [{','.join(labels(c, n))}]")
+        elif cmd == "stalled":
+            say(stalled(c, *rest[:1]))
+        elif cmd == "backlog":
+            names = [x for x in rest if x != "--all"]
+            say(backlog(c, (names or [who()])[0].lower(), "--all" in rest))
+        elif cmd == "desk":
+            say(desk(c))
+        elif cmd == "steps" and rest:
+            n = issue(c, rest[0])["n"]
+            add_steps(c, n, sys.stdin.read())
+            say("\n".join(step_lines(c, n)))
+        elif cmd == "tick" and rest:
+            say("\n".join(tick(c, x) for x in rest))
+        elif cmd == "todo":
+            say(todo(c, *rest[:1]))
+        elif cmd == "serve":
+            serve(*rest[:1])
+        else:
+            print(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
