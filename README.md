@@ -90,6 +90,10 @@ ln -s ~/.claude/skills/issue-tracking/track ~/.local/bin/track
 track --test
 ```
 
+On Windows, call `track.cmd` from the same folder, or add that folder to your PATH.
+
+Tested with Claude Code 2.1.339 on macOS 27.2.1 (Python 3.14.2) and on Windows 11 Enterprise 25H2, build 26200 (Python 3.11.4).
+
 Then file the first issue:
 
 ```

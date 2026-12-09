@@ -50,7 +50,7 @@ def now():
 
 
 def who():
-    return os.environ.get("TRACK_USER") or os.environ.get("USER") or "agent"
+    return os.environ.get("TRACK_USER") or os.environ.get("USER") or os.environ.get("USERNAME") or "agent"
 
 
 def db():
@@ -60,6 +60,8 @@ def db():
     c = sqlite3.connect(DB)
     c.row_factory = sqlite3.Row
     c.executescript(SCHEMA)
+    c.execute("delete from labels where name<>lower(name) and exists(select 1 from labels l where l.n=labels.n and l.name=lower(labels.name))")
+    c.execute("update labels set name=lower(name) where name<>lower(name)")
     return c
 
 
@@ -80,7 +82,7 @@ def touch(c, n):
 
 def relabel(c, n, ops):
     for op in ops:
-        name = op[1:] if op[:1] in "+-" else op
+        name = (op[1:] if op[:1] in "+-" else op).lower()
         if op.startswith("-"):
             c.execute("delete from labels where n=? and name=?", (n, name))
             continue
@@ -102,7 +104,7 @@ def line(c, r, extra=""):
 
 def rows(c, state, label=None, order="n", limit=-1):
     q = "select i.* from issues i where state=?" + (" and exists(select 1 from labels l where l.n=i.n and l.name=?)" if label else "")
-    return c.execute(q + f" order by {order} limit {limit}", (state, label) if label else (state,)).fetchall()
+    return c.execute(q + f" order by {order} limit {limit}", (state, label.lower()) if label else (state,)).fetchall()
 
 
 def new(c, title, body, *tags):
@@ -322,12 +324,21 @@ def test():
     h = new(c, "make the account", "", "needs-human")
     relabel(c, a, ["+ball/lead", "+ball/builder", "-when/now", "+when/later"])
     assert labels(c, a) == ["ball/builder", "builder", "when/later"]
+    s = new(c, "audit", "", "SEC", "ball/SEC", "when/now")
+    assert labels(c, s) == ["ball/sec", "sec", "when/now"] and f"#{s} " in backlog(c, "sec") and rows(c, "open", "Ball/Sec")
+    c.execute("insert into labels values(?, 'Ball/Sec')", (s,))
+    c.execute("insert into labels values(?, 'Extra')", (s,))
+    c.commit()
+    c.close()
+    c = db()
+    assert labels(c, s) == ["ball/sec", "extra", "sec", "when/now"]
+    c.execute("update issues set state='closed', closed=? where n=?", (now(), s))
     assert re.search(r"\(opened \d{4}-\d\d-\d\d \d\d:\d\d, updated \d{4}-\d\d-\d\d \d\d:\d\d\)$", line(c, issue(c, a)))
     out = backlog(c, "builder")
     assert "LATER (1): track backlog builder --all" in out and f"#{b}" in out and "WAITING ON OTHERS (1)" in out
     assert f"#{a} " in backlog(c, "builder", True)
     add_steps(c, h, "Open the sign-up page\n`$ ls -la`\n")
-    assert "ball/human" in labels(c, h) and f"{h}.2 `ls -la 2>&1 | tee -a {LOGS}/{h}.2.log`" in desk(c)
+    assert "ball/human" in labels(c, h) and f"{h}.2 `ls -la 2>&1 | tee -a {LOGS / f'{h}.2.log'}`" in desk(c)
     assert tick(c, f"{h}.1") == f"ticked {h}.1" and "move its ball" in tick(c, f"{h}.2")
     c.execute("update issues set updated='2000-01-01T00:00:00Z' where n=?", (b,))
     assert f"#{b} " in stalled(c) and f"#{h} " not in stalled(c)
@@ -335,9 +346,13 @@ def test():
     src = tmp / "src"
     src.mkdir()
     (src / "a.py").write_text(f"x = 1  # TODO\ny = 2  # TODO(#{t})\nz = 3  # BACKLOG(#999)\n")
-    os.mkfifo(src / "pipe")
-    (src / "zero").symlink_to("/dev/zero")
-    (src / "gone").symlink_to(src / "missing")
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(src / "pipe")
+    try:
+        (src / "zero").symlink_to("/dev/zero")
+        (src / "gone").symlink_to(src / "missing")
+    except OSError:
+        pass
     rep = todo(c, src)
     assert "untracked" in rep and "BACKLOG(#999) points at a missing" in rep and "no tag in code" not in rep
     c.execute("update issues set state='closed', closed=? where n=?", (now(), t))
