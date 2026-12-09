@@ -228,7 +228,7 @@ def todo(c, root="."):
 
 
 PAGE = """<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Human's Desk</title>
-<style>body{font:15px/1.5 system-ui,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem;color-scheme:light dark}
+<style>:root{color-scheme:light dark}body{font:15px/1.5 system-ui,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem}
 section{margin:1.5rem 0;padding-top:.5rem;border-top:1px solid #8884}h2{font-size:1.05rem;margin:.2rem 0}
 label{display:block;margin:.35rem 0}code{background:#8882;padding:0 .3rem;border-radius:3px;word-break:break-all}
 button{margin-left:.4rem;font-size:.8rem}.done{opacity:.5}.body{white-space:pre-wrap;color:#888}.when{font-size:.8rem;color:#888}</style>

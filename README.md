@@ -69,7 +69,10 @@ Commands log to ~/.track/logs: the human never pastes output back.
 
 **The same Desk in the browser** (`track serve`, this machine only): a tick box per step and a Copy button per command.
 
-![The Human's Desk page: two open items with numbered steps, tick boxes and a Copy button](docs/desk.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/desk-dark.png">
+  <img alt="The Human's Desk page: two open items with numbered steps, tick boxes and a Copy button" src="docs/desk.png">
+</picture>
 
 **Work nobody has touched in two days:**
 
